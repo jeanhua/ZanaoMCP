@@ -4,22 +4,164 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-resty/resty/v2"
 )
 
 type ZanaoClient struct {
 	client      *resty.Client
+	mu          sync.RWMutex
+	refreshMu   sync.Mutex
 	schoolalias string
 	token       string
+	initErr     error
 }
 
 func NewZanaoClient(token string, schoolAlias string) *ZanaoClient {
 	return &ZanaoClient{
-		client:      resty.New(),
+		client:      resty.New().SetTimeout(30 * time.Second),
 		token:       token,
 		schoolalias: schoolAlias,
 	}
+}
+
+// NewErrorClient 返回一个所有请求都会直接返回指定错误的客户端（用于鉴权失败等场景）。
+func NewErrorClient(err error) *ZanaoClient {
+	c := NewZanaoClient("", "")
+	c.initErr = err
+	return c
+}
+
+func (c *ZanaoClient) currentToken() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.token
+}
+
+// postOnce 发送一次请求（不检查业务 errno）。
+func (c *ZanaoClient) postOnce(target string, form map[string]string) ([]byte, error) {
+	c.mu.RLock()
+	token, alias := c.token, c.schoolalias
+	c.mu.RUnlock()
+
+	req := c.client.R().
+		SetHeaders(getHeaders(token, alias))
+	if len(form) > 0 {
+		req = req.SetFormData(form)
+	}
+	resp, err := req.Post(target)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body(), nil
+}
+
+func envelopeError(body []byte) *APIError {
+	var env struct {
+		ErrNo  int    `json:"errno"`
+		ErrMsg string `json:"errmsg"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return nil
+	}
+	if env.ErrNo == 0 {
+		return nil
+	}
+	return &APIError{ErrNo: env.ErrNo, ErrMsg: env.ErrMsg}
+}
+
+// postRaw 发送请求并检查业务 errno；遇到 errno=20（登录失效）时自动刷新 token 并重试一次。
+func (c *ZanaoClient) postRaw(target string, form map[string]string) ([]byte, error) {
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
+	usedToken := c.currentToken()
+	body, err := c.postOnce(target, form)
+	if err != nil {
+		return nil, err
+	}
+	if ae := envelopeError(body); ae != nil {
+		if ae.ErrNo == 20 && c.tryRefresh(usedToken) {
+			body, err = c.postOnce(target, form)
+			if err != nil {
+				return nil, err
+			}
+			if ae2 := envelopeError(body); ae2 != nil {
+				return nil, ae2
+			}
+			return body, nil
+		}
+		return nil, ae
+	}
+	return body, nil
+}
+
+// tryRefresh 在登录失效时尝试自动续期：
+//  1. 调用 App 端 /app/checkuser 用 refresh_token 换取新 token；
+//  2. 若环境变量提供 ZANAO_USERNAME + ZANAO_PASSWORD，则自动重新登录。
+//
+// 成功更新客户端 token 时返回 true。
+func (c *ZanaoClient) tryRefresh(failedToken string) bool {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.mu.RLock()
+	curToken, alias := c.token, c.schoolalias
+	c.mu.RUnlock()
+	if curToken != failedToken {
+		// 其他并发请求已经刷新过 token
+		return true
+	}
+
+	if curToken != "" {
+		if info, err := AppCheckUser(curToken, alias); err == nil {
+			newToken := curToken
+			newAlias := alias
+			if info.RefreshToken != "" {
+				newToken = info.RefreshToken
+			}
+			if newAlias == "" && info.CommunityInfo.AliasName != "" {
+				newAlias = info.CommunityInfo.AliasName
+			}
+			if newToken != curToken || newAlias != alias {
+				c.mu.Lock()
+				c.token = newToken
+				c.schoolalias = newAlias
+				c.mu.Unlock()
+				if newToken != curToken {
+					persistRefreshedToken(curToken, newToken, newAlias, "")
+				}
+				return true
+			}
+		}
+	}
+
+	username := strings.TrimSpace(os.Getenv("ZANAO_USERNAME"))
+	password := os.Getenv("ZANAO_PASSWORD")
+	if username != "" && password != "" {
+		if token, err := AppLogin(username, password); err == nil && token != "" {
+			newAlias := alias
+			if info, err := AppCheckUser(token, newAlias); err == nil {
+				if newAlias == "" && info.CommunityInfo.AliasName != "" {
+					newAlias = info.CommunityInfo.AliasName
+				}
+				if info.RefreshToken != "" {
+					token = info.RefreshToken
+				}
+			}
+			c.mu.Lock()
+			c.token = token
+			c.schoolalias = newAlias
+			c.mu.Unlock()
+			persistRefreshedToken(curToken, token, newAlias, username)
+			return true
+		}
+	}
+	return false
 }
 
 // ------------------------------------------------------------------------------- //
@@ -27,27 +169,21 @@ func NewZanaoClient(token string, schoolAlias string) *ZanaoClient {
 // ------------------------------------------------------------------------------- //
 
 func (c *ZanaoClient) fetchPost(url string) (*[]Post, error) {
-	headers := getHeaders(c.token, c.schoolalias)
-	// 先尝试 data 为对象 {"data": {"list": [...]}} 的格式
-	var resp dataList[Post]
-	restyResp, err := c.client.R().
-		SetHeaders(headers).
-		SetResult(&resp).
-		Post(url)
-
+	body, err := c.postRaw(url, nil)
 	if err != nil {
 		return nil, err
 	}
 
-	// 如果 List 有数据，直接返回
-	if resp.Data.List != nil {
+	// 先尝试 data 为对象 {"data": {"list": [...]}} 的格式
+	var resp dataList[Post]
+	if err := json.Unmarshal(body, &resp); err == nil && resp.Data.List != nil {
 		return &resp.Data.List, nil
 	}
 
 	// 否则尝试 data 为直接数组 {"data": [...]} 的格式
 	var arrResp dataArray[Post]
-	if err := json.Unmarshal(restyResp.Body(), &arrResp); err != nil {
-		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(restyResp.Body()))
+	if err := json.Unmarshal(body, &arrResp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	return &arrResp.Data, nil
 }
@@ -86,13 +222,13 @@ func (c *ZanaoClient) SearchHistory(keyword string, page int, rangeTime string) 
 // sign: 签名参数
 func (c *ZanaoClient) GetComment(threadID string) (*[]Comment, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/comment/list?id=%s", threadID)
-	var resp dataList[Comment]
-	_, err := c.client.R().
-		SetHeaders(getHeaders(c.token, c.schoolalias)).
-		SetResult(&resp).
-		Post(url)
+	body, err := c.postRaw(url, nil)
 	if err != nil {
 		return nil, err
+	}
+	var resp dataList[Comment]
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	return &resp.Data.List, nil
 }
@@ -100,13 +236,13 @@ func (c *ZanaoClient) GetComment(threadID string) (*[]Comment, error) {
 // GetMessage 获取用户消息列表
 func (c *ZanaoClient) GetMessage() (*[]Message, error) {
 	url := "https://api.x.zanao.com/msg/list?from_time=0"
-	var resp dataList[Message]
-	_, err := c.client.R().
-		SetHeaders(getHeaders(c.token, c.schoolalias)).
-		SetResult(&resp).
-		Post(url)
+	body, err := c.postRaw(url, nil)
 	if err != nil {
 		return nil, err
+	}
+	var resp dataList[Message]
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	return &resp.Data.List, nil
 }
@@ -114,13 +250,13 @@ func (c *ZanaoClient) GetMessage() (*[]Message, error) {
 // GetUserInfo 获取当前用户信息
 func (c *ZanaoClient) GetUserInfo() (*UserInfo, error) {
 	url := "https://api.x.zanao.com/user/info?from=mine"
-	var resp UserInfo
-	_, err := c.client.R().
-		SetHeaders(getHeaders(c.token, c.schoolalias)).
-		SetResult(&resp).
-		Post(url)
+	body, err := c.postRaw(url, nil)
 	if err != nil {
 		return nil, err
+	}
+	var resp UserInfo
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	return &resp, nil
 }
@@ -128,13 +264,13 @@ func (c *ZanaoClient) GetUserInfo() (*UserInfo, error) {
 // GetCategory 获取帖子分类列表
 func (c *ZanaoClient) GetCategory() (*[]Category, error) {
 	url := "https://api.x.zanao.com/catelist?from=post&is_cross=0&cross_all=1"
-	var resp cateList
-	_, err := c.client.R().
-		SetHeaders(getHeaders(c.token, c.schoolalias)).
-		SetResult(&resp).
-		Post(url)
+	body, err := c.postRaw(url, nil)
 	if err != nil {
 		return nil, err
+	}
+	var resp cateList
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	return &resp.Data.CateList, nil
 }
@@ -143,6 +279,10 @@ func (c *ZanaoClient) GetCategory() (*[]Category, error) {
 // threadID: 帖子ID
 func (c *ZanaoClient) GetThreadInfo(threadID string) (*ThreadDetail, error) {
 	url := "https://api.x.zanao.com/thread/info"
+	body, err := c.postRaw(url, map[string]string{"id": threadID})
+	if err != nil {
+		return nil, err
+	}
 	var resp struct {
 		ErrNo  int    `json:"errno"`
 		ErrMsg string `json:"errmsg"`
@@ -150,16 +290,11 @@ func (c *ZanaoClient) GetThreadInfo(threadID string) (*ThreadDetail, error) {
 			Detail ThreadDetail `json:"detail"`
 		} `json:"data"`
 	}
-	_, err := c.client.R().
-		SetHeaders(getHeaders(c.token, c.schoolalias)).
-		SetFormData(map[string]string{"id": threadID}).
-		SetResult(&resp).
-		Post(url)
-	if err != nil {
-		return nil, err
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	if resp.ErrNo != 0 {
-		return nil, fmt.Errorf("API error: %s (errno=%d)", resp.ErrMsg, resp.ErrNo)
+		return nil, &APIError{ErrNo: resp.ErrNo, ErrMsg: resp.ErrMsg}
 	}
 	return &resp.Data.Detail, nil
 }
@@ -170,25 +305,14 @@ func (c *ZanaoClient) GetThreadInfo(threadID string) (*ThreadDetail, error) {
 //
 // ------------------------------------------------------------------------------- //
 
-func postData[T any](c *ZanaoClient, url string, data any) (*T, error) {
+func postData[T any](c *ZanaoClient, url string) (*T, error) {
+	body, err := c.postRaw(url, nil)
+	if err != nil {
+		return nil, err
+	}
 	var resp basicData[T]
-	if data != nil {
-		_, err := c.client.R().
-			SetHeaders(getHeaders(c.token, c.schoolalias)).
-			SetBody(data).
-			SetResult(&resp).
-			Post(url)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		_, err := c.client.R().
-			SetHeaders(getHeaders(c.token, c.schoolalias)).
-			SetResult(&resp).
-			Post(url)
-		if err != nil {
-			return nil, err
-		}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse response: %w (body: %s)", err, string(body))
 	}
 	return &resp.Data, nil
 }
@@ -197,7 +321,7 @@ func postData[T any](c *ZanaoClient, url string, data any) (*T, error) {
 // threadID: 帖子ID
 func (c *ZanaoClient) LikePost(threadID string) (bool, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/thread/like?id=%s&comment_id=0&action=1", threadID)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -207,7 +331,7 @@ func (c *ZanaoClient) LikePost(threadID string) (bool, error) {
 // threadID: 帖子ID
 func (c *ZanaoClient) UnLikePost(threadID string) (bool, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/thread/like?id=%s&comment_id=0&action=0", threadID)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -218,7 +342,7 @@ func (c *ZanaoClient) UnLikePost(threadID string) (bool, error) {
 // commentID: 评论ID
 func (c *ZanaoClient) LikeComment(threadID string, commentID string) (bool, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/comment/like?id=%s&comment_id=%s&action=1", threadID, commentID)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -229,7 +353,7 @@ func (c *ZanaoClient) LikeComment(threadID string, commentID string) (bool, erro
 // commentID: 评论ID
 func (c *ZanaoClient) UnLikeComment(threadID string, commentID string) (bool, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/comment/like?id=%s&comment_id=%s&action=0", threadID, commentID)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -249,7 +373,7 @@ func (c *ZanaoClient) PostComment(threadID string, content string, replyCommentI
 		rootCommentID = "0"
 	}
 	url := fmt.Sprintf("https://api.x.zanao.com/comment/post?id=%s&content=%s&reply_comment_id=%s&root_comment_id=%s&use_anon=%d&from=detail", threadID, url.QueryEscape(content), replyCommentID, rootCommentID, useAnon)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -260,7 +384,7 @@ func (c *ZanaoClient) PostComment(threadID string, content string, replyCommentI
 // commentID: 评论ID
 func (c *ZanaoClient) DeleteComment(threadID string, commentID string) (bool, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/comment/delete?comment_id=%s&id=%s", commentID, threadID)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -288,7 +412,7 @@ func (c *ZanaoClient) CreatePost(title string, content string, cateID string, im
 		cateID,
 		isCommentClose,
 	)
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -299,7 +423,7 @@ func (c *ZanaoClient) CreatePost(title string, content string, cateID string, im
 // action: 操作类型 finish(结束帖子需求并隐藏发帖人信息)
 func (c *ZanaoClient) ChangePostStatus(threadID string, action string) (bool, error) {
 	url := fmt.Sprintf("https://api.x.zanao.com/thread/change?id=%s&act=%s", threadID, url.QueryEscape(action))
-	if _, err := postData[any](c, url, nil); err != nil {
+	if _, err := postData[any](c, url); err != nil {
 		return false, err
 	}
 	return true, nil

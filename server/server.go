@@ -40,6 +40,13 @@ func StartServer() {
 	tools.GetUserInfoTool(s)
 	tools.GetCategoriesTool(s)
 
+	// 鉴权相关工具
+	tools.LoginTool(s)
+	tools.WeChatLoginTool(s)
+	tools.WeChatLoginCheckTool(s)
+	tools.AuthStatusTool(s)
+	tools.LogoutTool(s)
+
 	if err := s.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}

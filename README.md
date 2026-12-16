@@ -30,20 +30,46 @@ go build -o zanao-mcp
 
 ## 配置
 
-在使用之前，需要设置以下环境变量：
+### 方式一：直接登录（推荐）
+
+支持微信授权登录与手机号/用户名 + 密码登录，登录态保存在本地配置文件（默认 `<用户配置目录>/zanao/config.json`，可用 `ZANAO_CONFIG` 指定），与 ZanaoCLI 共用：
+
+**微信授权登录（MCP 工具）**
+
+1. 调用 `campus_market_wechat_login`，获取形如 `weixin://dl/business/?t=...` 的登录链接和登录 code；
+2. 在微信中打开该链接并确认授权；
+3. 调用 `campus_market_wechat_login_check` 并传入 `code`。若返回“仍在等待”，请稍后再次调用（小程序显示登录成功后通常即可完成；Windows 下若网页 logincheck 仍为等待，会自动从本地微信小程序登录响应中读取新 token，并尝试自动识别学校别名；链接无法拉起时也可直接在微信中打开“赞哦校园集市”小程序）；若过期，重新调用 `campus_market_wechat_login`。
+
+**账号密码登录**
+
+MCP 也支持通过 `campus_market_login` 工具使用手机号/用户名 + 密码登录；也可以先在终端用 ZanaoCLI 登录：
+
+```bash
+zanao login --wechat --school scu
+# 或
+zanao login --username 13800000000 --school scu
+```
+
+登录后直接启动 MCP 即可，无需再配置 token。
+
+> 注意：官方 App / 小程序 / 网页端都没有“短信验证码登录”接口。已探测到的短信接口 `/tutor-api/sms/codesend`、`/tutor-api/sms/codeverify` 需要在已登录状态下调用，用于手机号验证，而不是登录。
+
+### 方式二：环境变量
 
 | 环境变量 | 说明 | 示例 |
 |---------|------|------|
-| `ZANAO_TOKEN` | 赞哦平台的用户 Token | `your_token_here` |
-| `ZANAO_SCHOOL_ALIAS` | 学校别名 | `scu` |
+| `ZANAO_TOKEN` | 赞哦平台的用户 Token（优先于本地配置） | `your_token_here` |
+| `ZANAO_SCHOOL_ALIAS` | 学校别名（优先于本地配置） | `scu` |
+| `ZANAO_USERNAME` | 可选：无 token 时自动登录的手机号/用户名 | `13800000000` |
+| `ZANAO_PASSWORD` | 可选：自动登录密码 | `your_password` |
 
-### 获取 Token
+> Token 失效（errno=20）时，MCP 会优先通过 App 端 `/app/checkuser` 刷新 token 并重试；若配置了 `ZANAO_USERNAME` / `ZANAO_PASSWORD` 也会自动重新登录。
+
+### 获取 Token（抓包方式）
 
 1. 登录**赞哦电脑端微信小程序**
 2. 在抓包工具中(推荐Fiddler Classic)查看网络请求
 3. 从请求头中找到 `X-Sc-Od` 字段
-
-## 使用
 
 ### 在 Claude Desktop 中使用
 
@@ -105,9 +131,19 @@ go build -o zanao-mcp
 
 | 工具名 | 描述 |
 |-------|------|
-| `get_user_info` | 获取当前用户信息 |
-| `get_messages` | 获取用户消息列表 |
-| `get_categories` | 获取帖子分类列表 |
+| `campus_market_get_user_info` | 获取当前用户信息 |
+| `campus_market_get_messages` | 获取用户消息列表 |
+| `campus_market_get_categories` | 获取帖子分类列表 |
+
+### 鉴权相关
+
+| 工具名 | 描述 |
+|-------|------|
+| `campus_market_login` | 手机号/用户名 + 密码登录并保存 token（与 CLI 共用配置） |
+| `campus_market_wechat_login` | 生成微信授权登录链接与 code |
+| `campus_market_wechat_login_check` | 查询微信授权状态，成功后保存 token |
+| `campus_market_auth_status` | 查看当前登录状态与校验结果 |
+| `campus_market_logout` | 清除本地保存的登录 token |
 
 ## 项目结构
 
@@ -120,11 +156,17 @@ ZanaoMCP/
 │   ├── post.go       # 帖子相关工具
 │   ├── comment.go    # 评论相关工具
 │   ├── user.go       # 用户相关工具
-│   └── client.go     # 客户端初始化
+│   ├── auth.go       # 登录/登录状态/退出工具
+│   └── client.go     # 客户端初始化（环境变量 / 本地配置 / 自动登录）
 └── zanao/            # 赞哦 API 客户端
-    ├── zanao.go      # 客户端实现
+    ├── zanao.go      # 客户端实现（含 errno=20 自动刷新重试）
     ├── model.go      # 数据模型
-    └── header.go     # 请求头配置
+    ├── header.go     # 小程序端请求头配置
+    ├── sign.go       # App 端请求签名（X-Sc-Ah）
+    ├── app.go        # App 端登录/刷新接口
+    ├── wechat.go     # 微信授权登录（授权链接 + 状态轮询）
+    ├── wechat_scan*.go # Windows 下从微信小程序运行时提取登录 token 的兜底实现
+    └── auth.go       # 登录态解析与本地配置
 ```
 
 ## 许可证
